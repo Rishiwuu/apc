@@ -1,6 +1,6 @@
 # Predictive Adaptive Optics Pipeline
 
-A lightweight, real-time-capable adaptive optics (AO) pipeline built on
+This is a lightweight, real-time-capable adaptive optics (AO) pipeline built on
 commodity hardware, integrating wave-optical simulation, wavefront sensing,
 modal reconstruction, temporal prediction, and closed-loop control.
 
@@ -63,12 +63,12 @@ Closed-Loop Controller (integrator + prediction blend)
 
 | Script | Description |
 |--------|-------------|
-| `validate_slopes.py` | Day 2: Slope fidelity (R2 > 0.90 for all modes) |
-| `validate_reconstruction.py` | Day 3: Modal reconstruction quality (R2 > 0.94) |
-| `validate_seeing.py` | Day 4: Validation of r0/tau0 estimator |
-| `train_predictor.py` | Day 5: GRU training + persistence baseline comparison |
-| `benchmark.py` | Day 6: Closed-loop Strehl/WFE/latency benchmarks |
-| `dashboard.py` | Day 7: Real-time 6-panel AO dashboard |
+| `validate_slopes.py` |Slope fidelity (R2 > 0.90 for all modes) |
+| `validate_reconstruction.py` |Modal reconstruction quality (R2 > 0.94) |
+| `validate_seeing.py` |Validation of r0/tau0 estimator |
+| `train_predictor.py` |GRU training + persistence baseline comparison |
+| `benchmark.py` |Closed-loop Strehl/WFE/latency benchmarks |
+| `dashboard.py` |Real-time 6-panel AO dashboard |
 
 ## Quick Start
 
@@ -97,14 +97,14 @@ python dashboard.py
 
 ## Validated Results
 
-### Day 2: Slope Validation
+###Slope Validation
 - Tip/Tilt: R2 = 1.0000 (perfect)
 - Defocus: R2 = 0.9881
 - Coma: R2 = 0.9264
 - Turbulence (noisy): R2 = 0.9004
 - Interior subapertures: 177 of 289 (edge-filtered)
 
-### Day 3: Reconstruction Validation
+###Reconstruction Validation
 - Mode isolation ratio > 5 for all tested modes
 - Turbulence R2 = 0.9943
 - Scale factor ~1.6x (HCIPy convention, not an error)

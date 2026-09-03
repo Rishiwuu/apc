@@ -76,22 +76,22 @@ Closed-Loop Controller (integrator + prediction blend)
 # Install dependencies
 pip install -r requirements.txt
 
-# Run slope validation (Day 2)
+# Run slope validation
 python validate_slopes.py
 
-# Run reconstruction validation (Day 3)
+# Run reconstruction validation
 python validate_reconstruction.py
 
-# Run seeing estimation validation (Day 4)
+# Run seeing estimation validation
 python validate_seeing.py
 
-# Train GRU predictor (Day 5)
+# Train GRU predictor
 python train_predictor.py
 
-# Run closed-loop benchmark (Day 6)
+# Run closed-loop benchmark
 python benchmark.py
 
-# Launch interactive dashboard (Day 7)
+# Launch interactive dashboard
 python dashboard.py
 ```
 

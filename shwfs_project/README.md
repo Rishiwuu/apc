@@ -56,8 +56,8 @@ Closed-Loop Controller (integrator + prediction blend)
 | Stage 4 | `reconstruction.py` | Zonal & modal reconstruction + Zernike decomposition |
 | Stage 7 | `predictor.py` | GRU temporal predictor + blend-weight MLP |
 | Stage 8 | `seeing_estimation.py` | r0/tau0 estimation from Zernike time series |
-| Stage 10 | `deformable_mirror.py` | Gaussian IF deformable mirror model |
-| Stage 11 | `deformable_mirror.py` | Closed-loop AO controller |
+| Stage 10 | `deformable_mirror.py` | Gaussian IF deformable mirror model + zonal `ClosedLoopController` |
+| Stage 11 | `closed_loop.py` | `ModalClosedLoopController` |
 
 ## Validation Scripts
 
@@ -75,6 +75,9 @@ Closed-Loop Controller (integrator + prediction blend)
 ```bash
 # Install dependencies
 pip install -r requirements.txt
+
+# Run tests
+python -m pytest tests/ -v
 
 # Run slope validation (Day 2)
 python validate_slopes.py
@@ -98,16 +101,24 @@ python dashboard.py
 ## Validated Results
 
 ### Day 2: Slope Validation
-- Tip/Tilt: R2 = 1.0000 (perfect)
+- Tip/Tilt: R2 = 1.0000, scale = 0.989 (self-calibrated TCoG centroid gain)
 - Defocus: R2 = 0.9881
+- Astigmatism: R2 = 0.9880, scale = 1.001
 - Coma: R2 = 0.9264
-- Turbulence (noisy): R2 = 0.9004
+- Turbulence (noisy): R2 = 0.8894 (clean: 0.9029)
 - Interior subapertures: 177 of 289 (edge-filtered)
 
 ### Day 3: Reconstruction Validation
 - Mode isolation ratio > 5 for all tested modes
-- Turbulence R2 = 0.9943
-- Scale factor ~1.6x (HCIPy convention, not an error)
+- Turbulence R2 = 0.9926
+- Unit-calibrated modal reconstruction (no hardcoded gain factor)
+
+### Day 6: Closed-Loop Benchmark
+- Open loop: WFE = 3.168 rad, Strehl = 0.0000
+- Closed loop: WFE = 0.937 rad, Strehl = 0.4773 (70.4% WFE reduction)
+
+### Automated Tests (`tests/`)
+- `python -m pytest tests/ -v`: 22 passed (`test_closed_loop.py` + `test_components.py`)
 
 ## Requirements
 

@@ -25,11 +25,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 sys.path.insert(0, ".")
+import _hcipy_compat
 from turbulence import TurbulenceGenerator
 from shwfs_sim import SHWFSSimulator
 from reconstruction import ModalReconstructor, ZernikeDecomposer
 from deformable_mirror import DeformableMirror, ClosedLoopController
+from closed_loop import ModalClosedLoopController
 from predictor import PersistencePredictor
+
 
 try:
     import torch
@@ -93,6 +96,7 @@ zd = ZernikeDecomposer(gen.pupil_grid, PUPIL_DIAMETER, num_modes=NUM_ZERNIKE)
 pupil_x = np.asarray(gen.pupil_grid.x)
 pupil_y = np.asarray(gen.pupil_grid.y)
 aperture = np.asarray(wfs.aperture) > 0.5
+mask_2d  = aperture.reshape(GRID_SIZE, GRID_SIZE)
 
 dm = DeformableMirror(
     N_ACTUATORS, PUPIL_DIAMETER, coupling=0.10,
@@ -136,47 +140,21 @@ print(f"  Mean Strehl: {np.mean(open_strehl):.4f}")
 # --- Run closed-loop (integrator only) ------------------------------------
 print("\nClosed-loop (integrator, gain={:.2f})...".format(GAIN))
 
-dm_commands = np.zeros(dm.n_total)
+controller = ModalClosedLoopController(
+    wfs=wfs, reconstructor=recon, decomposer=zd, dm=dm,
+    gain=GAIN, interior_mask=interior,
+)
 closed_rms = []
 closed_strehl = []
 closed_latency = []
 
 for i in range(N_FRAMES):
     t0_frame = time.perf_counter()
-
-    # 1. Apply current DM correction.
-    dm_phase = dm.apply(dm_commands)
-    atm_flat = np.nan_to_num(screens[i].ravel(), nan=0.0)
-    corrected = atm_flat - dm_phase
-
-    # 2. Measure (pass corrected phase through SH-WFS).
-    corrected_2d = corrected.reshape(GRID_SIZE, GRID_SIZE)
-    mask_2d = aperture.reshape(GRID_SIZE, GRID_SIZE)
-    corrected_2d_masked = corrected_2d.copy()
-    corrected_2d_masked[~mask_2d] = np.nan
-
-    _, slopes = wfs.simulate_frame(corrected_2d_masked, noisy=True)
-
-    # 3. Reconstruct (slopes -> Zernike coefficients).
-    coeffs = recon.reconstruct(slopes[:, interior])
-
-    # 4. Synthesise correction phase on pupil grid.
-    correction_phase = zd.reconstruct(coeffs)
-    correction_flat = np.nan_to_num(correction_phase.ravel(), nan=0.0)
-
-    # 5. Fit DM to correction.
-    correction_commands = dm.fit_wavefront(correction_flat)
-    dm_commands += GAIN * correction_commands
-
-    # 6. Compute residual metrics.
-    residual = corrected[aperture]
-    residual -= residual.mean()
-    rms = np.std(residual)
-    strehl = np.exp(-rms ** 2) if rms < 2.0 else 0.0
+    tel = controller.step(screens[i], noisy=True)
     latency = (time.perf_counter() - t0_frame) * 1000
 
-    closed_rms.append(rms)
-    closed_strehl.append(strehl)
+    closed_rms.append(tel['residual_rms'])
+    closed_strehl.append(tel['strehl'])
     closed_latency.append(latency)
 
 print(f"  Mean WFE: {np.mean(closed_rms):.3f} rad "
@@ -245,15 +223,16 @@ ax4.legend()
 
 # Panel 5: DM commands heatmap (final state).
 ax5 = axes[1, 1]
-dm_2d = dm_commands.reshape(N_ACTUATORS, N_ACTUATORS)
+dm_commands_final = controller.dm_commands
+dm_2d = dm_commands_final.reshape(N_ACTUATORS, N_ACTUATORS)
 im = ax5.imshow(dm_2d, cmap="RdBu", origin="lower")
-ax5.set_title(f"Final DM commands\nRMS: {np.std(dm_commands):.3f} rad")
+ax5.set_title(f"Final DM commands\nRMS: {np.std(dm_commands_final):.3f} rad")
 plt.colorbar(im, ax=ax5, fraction=0.046, label="Command (rad)")
 
 # Panel 6: Ground truth vs corrected phase (last frame).
 ax6 = axes[1, 2]
 last_phase = np.nan_to_num(screens[-1].ravel(), nan=0.0)
-last_corrected = last_phase - dm.apply(dm_commands)
+last_corrected = last_phase - dm.apply(controller.dm_commands)
 last_corrected_2d = last_corrected.reshape(GRID_SIZE, GRID_SIZE)
 last_corrected_2d[~mask_2d] = np.nan
 im6 = ax6.imshow(last_corrected_2d, cmap="RdBu", origin="lower",
@@ -271,7 +250,7 @@ print(f"  Saved {out_path}")
 np.savez("outputs/benchmark_results.npz",
          timestamps=timestamps, open_rms=open_rms, closed_rms=closed_rms,
          open_strehl=open_strehl, closed_strehl=closed_strehl,
-         closed_latency=closed_latency, dm_commands=dm_commands)
+         closed_latency=closed_latency, dm_commands=controller.dm_commands)
 print(f"  Saved outputs/benchmark_results.npz")
 
 print(f"\n{'=' * 65}")

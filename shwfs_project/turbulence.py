@@ -15,9 +15,11 @@ tau0 ~ 0.314 * r0 / v_wind (Greenwood time constant approximation), so we
 don't have to fake it separately.
 """
 
+import _hcipy_compat
 import numpy as np
 import hcipy as hp
 from scipy.interpolate import RegularGridInterpolator
+
 
 class TurbulenceGenerator:
     """

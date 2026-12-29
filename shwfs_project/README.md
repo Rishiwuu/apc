@@ -1,6 +1,6 @@
 # Predictive Adaptive Optics Pipeline
 
-A lightweight, real-time-capable adaptive optics (AO) pipeline built on
+This is a lightweight, real-time-capable adaptive optics (AO) pipeline built on
 commodity hardware, integrating wave-optical simulation, wavefront sensing,
 modal reconstruction, temporal prediction, and closed-loop control.
 

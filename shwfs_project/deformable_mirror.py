@@ -25,6 +25,7 @@ Provides:
 
 import time
 import numpy as np
+from scipy.interpolate import griddata
 
 
 class DeformableMirror:
@@ -45,10 +46,19 @@ class DeformableMirror:
     """
 
     def __init__(self, n_actuators, pupil_diameter, coupling=0.10,
-                 pupil_grid_x=None, pupil_grid_y=None):
+                 pupil_grid_x=None, pupil_grid_y=None,
+                 aperture_mask=None, rcond=1e-2):
         self.n_act = n_actuators
         self.pupil_diameter = pupil_diameter
         self.coupling = coupling
+        self.aperture_mask = (
+            np.asarray(aperture_mask, dtype=bool).ravel()
+            if aperture_mask is not None else None
+        )
+        self.rcond = rcond
+        self._fit_cache = {}
+        self.pupil_x = None
+        self.pupil_y = None
 
         # Actuator positions: uniform grid spanning the pupil.
         act_coords = np.linspace(
@@ -78,11 +88,28 @@ class DeformableMirror:
                 np.asarray(pupil_grid_y).ravel(),
             )
 
+    @staticmethod
+    def _pinv_tall(matrix, rcond):
+        """
+        Fast SVD-equivalent pseudo-inverse for tall matrices (m >> n) via
+        eigendecomposition of the small n x n Gram matrix M^T M.
+        """
+        m, n = matrix.shape
+        if m <= 4 * n:
+            return np.linalg.pinv(matrix, rcond=rcond)
+        gram = matrix.T @ matrix
+        eigvals, eigvecs = np.linalg.eigh(gram)
+        cutoff = (rcond ** 2) * max(float(eigvals.max()), 0.0)
+        inv_eigvals = np.where(eigvals > cutoff, 1.0 / np.maximum(eigvals, 1e-30), 0.0)
+        return ((eigvecs * inv_eigvals) @ eigvecs.T) @ matrix.T
+
     def _build_influence_matrix(self, px, py):
         """
         Build the influence matrix M: (n_pixels, n_actuators).
         M[i, j] = Gaussian IF of actuator j evaluated at pixel i.
         """
+        self.pupil_x = px
+        self.pupil_y = py
         n_pix = len(px)
         M = np.zeros((n_pix, self.n_total))
         for j in range(self.n_total):
@@ -91,9 +118,28 @@ class DeformableMirror:
             r2 = dx ** 2 + dy ** 2
             M[:, j] = np.exp(-r2 / (2.0 * self.sigma2))
         self.influence_matrix = M
+        self._fit_cache.clear()
 
         # Precompute pseudo-inverse for fitting.
-        self.fit_matrix = np.linalg.pinv(M)
+        if self.aperture_mask is not None:
+            self.fit_matrix = self._pinv_tall(
+                M[self.aperture_mask, :], rcond=self.rcond
+            )
+        else:
+            self.fit_matrix = self._pinv_tall(M, rcond=1e-15)
+
+    def _get_masked_fit_matrix(self, mask):
+        """Return a cached pseudo-inverse for the given boolean pixel mask."""
+        if self.aperture_mask is not None and np.array_equal(mask, self.aperture_mask):
+            return self.fit_matrix
+        key = mask.tobytes()
+        fit_mat = self._fit_cache.get(key)
+        if fit_mat is None:
+            fit_mat = self._pinv_tall(
+                self.influence_matrix[mask, :], rcond=self.rcond
+            )
+            self._fit_cache[key] = fit_mat
+        return fit_mat
 
     def apply(self, commands):
         """
@@ -112,20 +158,35 @@ class DeformableMirror:
         assert len(c) == self.n_total
         return self.influence_matrix @ c
 
-    def fit_wavefront(self, target_phase):
+    def fit_wavefront(self, target_phase, mask=None):
         """
         Find actuator commands that best fit a target wavefront.
 
         Parameters
         ----------
         target_phase : np.ndarray, shape (n_pixels,)
-            Target phase on the pupil grid (radians).
+            Target phase on the pupil grid (radians). NaNs are ignored.
+        mask : np.ndarray of bool, optional
+            Boolean mask of pixels to include in the least-squares fit.
+            Defaults to ``self.aperture_mask`` if set.
 
         Returns
         -------
         commands : np.ndarray, shape (n_total,)
         """
-        return self.fit_matrix @ np.asarray(target_phase).ravel()
+        target = np.asarray(target_phase).ravel()
+        active_mask = self.aperture_mask if mask is None else np.asarray(mask, dtype=bool).ravel()
+
+        if active_mask is not None:
+            if np.isnan(target[active_mask]).any():
+                active_mask = active_mask & np.isfinite(target)
+            return self._get_masked_fit_matrix(active_mask) @ target[active_mask]
+
+        if np.isnan(target).any():
+            finite_mask = np.isfinite(target)
+            return self._get_masked_fit_matrix(finite_mask) @ target[finite_mask]
+
+        return self.fit_matrix @ target
 
 
 class ClosedLoopController:
@@ -154,7 +215,7 @@ class ClosedLoopController:
 
     def __init__(self, wfs, reconstructor, dm, decomposer=None,
                  gain=0.5, predictor=None, blend_controller=None,
-                 seeing_estimator=None):
+                 seeing_estimator=None, interior_mask=None):
         self.wfs = wfs
         self.recon = reconstructor
         self.dm = dm
@@ -163,6 +224,7 @@ class ClosedLoopController:
         self.predictor = predictor
         self.blend_ctrl = blend_controller
         self.seeing_est = seeing_estimator
+        self.interior = interior_mask
 
         # Persistent DM command accumulator.
         self.dm_commands = np.zeros(dm.n_total)
@@ -180,6 +242,46 @@ class ClosedLoopController:
         self._coeff_buffer = []
         self._pred_errors = []
         self._last_prediction = None
+
+    def _reconstruct_to_pupil(self, slopes, aperture):
+        """
+        Reconstruct WFS slopes onto the pupil grid.
+
+        Supports both ModalReconstructor (with decomposer) and
+        ZonalReconstructor (interpolated from Fried nodes to pupil pixels).
+        """
+        slopes_sel = slopes[:, self.interior] if self.interior is not None else slopes
+
+        if hasattr(self.recon, 'interaction_matrix'):
+            coeffs = self.recon.reconstruct(slopes_sel)
+            if self.decomposer is None:
+                raise ValueError("ZernikeDecomposer required when using ModalReconstructor")
+            recon_2d = self.decomposer.reconstruct(coeffs)
+            return recon_2d.ravel(), coeffs
+
+        # ZonalReconstructor path: map (N+1)x(N+1) Fried corner nodes onto pupil grid.
+        recon_nodes = self.recon.reconstruct(slopes_sel)
+        valid = np.isfinite(recon_nodes)
+        M = self.recon.N + 1
+        half_d = self.recon.pupil_diameter / 2.0
+        coords_1d = np.linspace(-half_d, half_d, M)
+        nx, ny = np.meshgrid(coords_1d, coords_1d)
+        pts = np.column_stack([nx.ravel()[valid], ny.ravel()[valid]])
+        vals = recon_nodes[valid]
+
+        px = self.dm.pupil_x if self.dm.pupil_x is not None else np.asarray(self.wfs.pupil_grid.x).ravel()
+        py = self.dm.pupil_y if self.dm.pupil_y is not None else np.asarray(self.wfs.pupil_grid.y).ravel()
+        target_pts = np.column_stack([px[aperture], py[aperture]])
+
+        interp_lin = griddata(pts, vals, target_pts, method='linear')
+        missing = np.isnan(interp_lin)
+        if np.any(missing):
+            interp_nn = griddata(pts, vals, target_pts[missing], method='nearest')
+            interp_lin[missing] = interp_nn
+
+        recon_flat = np.full(len(aperture), np.nan)
+        recon_flat[aperture] = interp_lin
+        return recon_flat, None
 
     def step(self, atmospheric_phase, noisy=True):
         """
@@ -203,32 +305,31 @@ class ClosedLoopController:
 
         # --- 1. Apply current DM correction ---
         dm_phase = self.dm.apply(self.dm_commands)
-        atm_flat = np.nan_to_num(atmospheric_phase.ravel(), nan=0.0)
+        atm_arr = np.asarray(atmospheric_phase)
+        grid_shape = self.wfs.aperture.grid.shape
+        atm_flat = np.nan_to_num(atm_arr.ravel(), nan=0.0)
         aperture = np.asarray(self.wfs.aperture) > 0.5
         corrected_phase = atm_flat - dm_phase
 
         # Create corrected phase screen for WFS.
-        corrected_2d = corrected_phase.reshape(atmospheric_phase.shape)
-        mask_2d = aperture.reshape(atmospheric_phase.shape)
+        corrected_2d = corrected_phase.reshape(grid_shape).copy()
+        mask_2d = aperture.reshape(grid_shape)
         corrected_2d[~mask_2d] = np.nan
 
         # --- 2. Measure ---
         _, slopes = self.wfs.simulate_frame(corrected_2d, noisy=noisy)
 
-        # --- 3. Reconstruct ---
-        # Convert slopes to wavefront (on node grid).
-        recon_phase_nodes = self.recon.reconstruct(slopes)
-        # Get valid node values.
-        valid = ~np.isnan(recon_phase_nodes)
-        recon_values = recon_phase_nodes[valid]
+        # --- 3. Reconstruct from WFS slopes ---
+        recon_flat, modal_coeffs = self._reconstruct_to_pupil(slopes, aperture)
 
         # --- 4. Optional: Zernike decomposition + prediction ---
         alpha = 0.0  # Default: no prediction.
-        measured_coeffs = None
+        measured_coeffs = modal_coeffs
         predicted_coeffs = None
 
         if self.decomposer is not None:
-            measured_coeffs = self.decomposer.decompose(corrected_2d)
+            if measured_coeffs is None:
+                measured_coeffs = self.decomposer.decompose(recon_flat)
             self._coeff_buffer.append(measured_coeffs.copy())
 
             if self.predictor is not None:
@@ -273,14 +374,12 @@ class ClosedLoopController:
             blended = alpha * predicted_coeffs + (1 - alpha) * measured_coeffs
             # Convert blended Zernike coefficients to phase on pupil grid.
             blended_phase = self.decomposer.reconstruct(blended)
-            target_flat = np.nan_to_num(blended_phase.ravel(), nan=0.0)
+            target_flat = blended_phase.ravel()
         else:
-            # Use measured wavefront directly -- interpolate node grid
-            # to pupil grid via DM influence functions.
-            target_flat = corrected_phase * aperture
+            target_flat = recon_flat
 
         # --- 6. Update DM commands (integrator) ---
-        correction_commands = self.dm.fit_wavefront(target_flat)
+        correction_commands = self.dm.fit_wavefront(target_flat, mask=aperture)
         self.dm_commands += self.gain * correction_commands
 
         # --- 7. Compute residual metrics ---

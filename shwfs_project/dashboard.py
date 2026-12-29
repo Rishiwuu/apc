@@ -29,17 +29,19 @@ import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 
 sys.path.insert(0, ".")
+import _hcipy_compat
 from turbulence import TurbulenceGenerator
 from shwfs_sim import SHWFSSimulator
 from reconstruction import ModalReconstructor, ZernikeDecomposer
 from deformable_mirror import DeformableMirror
+from closed_loop import ModalClosedLoopController
 
 
 # --- Configuration --------------------------------------------------------
 PUPIL_DIAMETER = 0.01
 GRID_SIZE      = 512      # Lower res for interactive speed
 NUM_LENSLETS   = 12       # Fewer lenslets = faster SH-WFS
-F_NUMBER       = 20
+F_NUMBER       = 50       # Keeps lambda * F# > pixel scale (no aliasing)
 WAVELENGTH     = 500e-9
 FLUX_SCALE     = 1e9
 NUM_ZERNIKE    = 15
@@ -94,7 +96,10 @@ dm = DeformableMirror(
 tau0 = gen.expected_tau0()
 dt = tau0 / 5.0
 
-dm_commands = np.zeros(dm.n_total)
+controller = ModalClosedLoopController(
+    wfs=wfs, reconstructor=recon, decomposer=zd, dm=dm,
+    gain=GAIN, interior_mask=interior,
+)
 strehl_history = []
 wfe_history = []
 frame_idx = [0]
@@ -166,49 +171,33 @@ plt.tight_layout()
 
 # --- Animation callback ---------------------------------------------------
 def update(frame):
-    global dm_commands
-
     t = frame * dt
 
-    # 1. Turbulence phase.
+    # Get turbulence phase and run one closed-loop step.
     turb_phase = gen.get_phase_screen(t=t)
+    tel = controller.step(turb_phase, noisy=True)
 
-    # 2. Apply DM correction.
-    dm_phase = dm.apply(dm_commands)
-    atm_flat = np.nan_to_num(turb_phase.ravel(), nan=0.0)
-    corrected = atm_flat - dm_phase
-    corrected_2d = corrected.reshape(GRID_SIZE, GRID_SIZE)
-    corrected_2d_masked = corrected_2d.copy()
-    corrected_2d_masked[~mask_2d] = np.nan
+    image    = tel['image']
+    slopes   = tel['slopes']
+    coeffs   = tel['coeffs']
+    rms      = tel['residual_rms']
+    strehl   = tel['strehl']
+    corrected = tel['residual_phase']
 
-    # 3. SH-WFS measurement.
-    image, slopes = wfs.simulate_frame(corrected_2d_masked, noisy=True)
-
-    # 4. Reconstruct.
-    coeffs = recon.reconstruct(slopes[:, interior])
-
-    # 5. Correction.
-    correction_phase = zd.reconstruct(coeffs)
-    correction_flat = np.nan_to_num(correction_phase.ravel(), nan=0.0)
-    correction_commands = dm.fit_wavefront(correction_flat)
-    dm_commands += GAIN * correction_commands
-
-    # 6. Metrics.
-    residual = corrected[aperture]
-    residual -= residual.mean()
-    rms = np.std(residual)
-    strehl = np.exp(-rms ** 2) if rms < 2.0 else 0.0
     strehl_history.append(strehl)
     wfe_history.append(rms)
 
     # --- Update plots ---
     im_turb.set_data(turb_phase)
+    corrected_2d = corrected.reshape(GRID_SIZE, GRID_SIZE)
     corrected_2d[~mask_2d] = np.nan
     im_corr.set_data(corrected_2d)
 
-    wfs_img = np.log10(np.asarray(image).reshape(image.shaped.shape) + 1)
-    im_wfs.set_data(wfs_img)
-    im_wfs.set_clim(0, wfs_img.max())
+    wfs_arr = np.asarray(image)
+    wfs_img = np.log10(wfs_arr.reshape(wfs_arr.shape[0], -1) + 1) if wfs_arr.ndim > 1 else np.log10(wfs_arr + 1)
+    wfs_img_2d = wfs_img if wfs_img.ndim == 2 else wfs_img.reshape(int(wfs_img.size**0.5), -1)
+    im_wfs.set_data(wfs_img_2d)
+    im_wfs.set_clim(0, wfs_img_2d.max())
 
     int_slopes = slopes[:, interior]
     rms_slope = np.sqrt(np.mean(int_slopes ** 2))

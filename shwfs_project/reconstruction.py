@@ -29,8 +29,10 @@ References
     JOSA 67 (1977)
 """
 
+import _hcipy_compat
 import numpy as np
 import hcipy as hp
+
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -58,12 +60,13 @@ class ZonalReconstructor:
     """
 
     def __init__(self, num_lenslets, pupil_diameter, subaperture_mask=None,
-                 f_lenslet=None, wavelength=500e-9):
+                 f_lenslet=None, wavelength=500e-9, centroid_gain=1.0):
         self.N = num_lenslets
         self.pupil_diameter = pupil_diameter
         self.d = pupil_diameter / num_lenslets     # lenslet pitch
         self.wavelength = wavelength
         self.f_lenslet = f_lenslet                  # may be None
+        self.centroid_gain = centroid_gain
 
         # ── Subaperture mask ──────────────────────────────────────────
         if subaperture_mask is not None:
@@ -179,8 +182,7 @@ class ZonalReconstructor:
         """
         if self.f_lenslet is None:
             raise ValueError("f_lenslet not set — cannot convert displacements")
-        # WFS centroid gain calibration (1.644)
-        scale = (2 * np.pi) / (1.644 * self.f_lenslet * self.wavelength)
+        scale = (2 * np.pi) / (self.centroid_gain * self.f_lenslet * self.wavelength)
         sx = centroid_displacements[0] * scale
         sy = centroid_displacements[1] * scale
         return np.concatenate([sx, sy])
@@ -257,12 +259,14 @@ class ModalReconstructor:
     """
 
     def __init__(self, subaperture_x, subaperture_y, pupil_diameter,
-                 num_modes=20, f_lenslet=None, wavelength=500e-9):
+                 num_modes=20, f_lenslet=None, wavelength=500e-9,
+                 centroid_gain=1.0):
         self.n_sub = len(subaperture_x)
         self.pupil_diameter = pupil_diameter
         self.num_modes = num_modes
         self.f_lenslet = f_lenslet
         self.wavelength = wavelength
+        self.centroid_gain = centroid_gain
         self.sa_x = np.asarray(subaperture_x)
         self.sa_y = np.asarray(subaperture_y)
 
@@ -300,10 +304,12 @@ class ModalReconstructor:
 
         B = np.zeros((2 * n, K))
 
-        # Create a minimal grid for evaluating Zernike at the SA positions
-        # plus perturbations.  We evaluate at (x, y), (x+eps, y), (x, y+eps).
-        all_x = np.concatenate([self.sa_x, self.sa_x + eps, self.sa_x])
-        all_y = np.concatenate([self.sa_y, self.sa_y, self.sa_y + eps])
+        # Create a minimal grid for evaluating Zernike derivatives via central
+        # differences: (x+eps, y), (x-eps, y), (x, y+eps), (x, y-eps).
+        # Using symmetric perturbations avoids evaluating at exact r=0 where
+        # HCIPy radial recurrence divides by zero.
+        all_x = np.concatenate([self.sa_x + eps, self.sa_x - eps, self.sa_x, self.sa_x])
+        all_y = np.concatenate([self.sa_y, self.sa_y, self.sa_y + eps, self.sa_y - eps])
         eval_grid = hp.CartesianGrid(hp.UnstructuredCoords([all_x, all_y]))
 
         for j in range(K):
@@ -313,12 +319,13 @@ class ModalReconstructor:
             zfunc = hp.zernike(n_rad, m_az, D=D)
             vals = np.asarray(zfunc(eval_grid))
 
-            z_0 = vals[:n]         # Z at (x, y)
-            z_dx = vals[n:2*n]     # Z at (x+eps, y)
-            z_dy = vals[2*n:]      # Z at (x, y+eps)
+            z_px = vals[:n]         # Z at (x+eps, y)
+            z_mx = vals[n:2*n]      # Z at (x-eps, y)
+            z_py = vals[2*n:3*n]    # Z at (x, y+eps)
+            z_my = vals[3*n:]       # Z at (x, y-eps)
 
-            dz_dx = (z_dx - z_0) / eps   # dZ/dx in rad/m
-            dz_dy = (z_dy - z_0) / eps   # dZ/dy in rad/m
+            dz_dx = (z_px - z_mx) / (2.0 * eps)   # dZ/dx in rad/m
+            dz_dy = (z_py - z_my) / (2.0 * eps)   # dZ/dy in rad/m
 
             B[:n, j] = dz_dx
             B[n:, j] = dz_dy
@@ -342,8 +349,7 @@ class ModalReconstructor:
         if slopes.ndim == 2 and slopes.shape[0] == 2:
             # Convert centroid displacements to wavefront slopes.
             if self.f_lenslet is not None:
-                # WFS centroid gain calibration (1.644)
-                scale = (2 * np.pi) / (1.644 * self.f_lenslet * self.wavelength)
+                scale = (2 * np.pi) / (self.centroid_gain * self.f_lenslet * self.wavelength)
             else:
                 scale = 1.0
             s = np.concatenate([slopes[0] * scale, slopes[1] * scale])

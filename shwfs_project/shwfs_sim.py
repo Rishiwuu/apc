@@ -13,8 +13,11 @@ propagation through the microlens array, Fried-geometry lenslet grid) are
 still used — only the centroid extraction step is replaced.
 """
 
+import warnings
+import _hcipy_compat
 import numpy as np
 import hcipy as hp
+
 
 
 class SHWFSSimulator:
@@ -59,17 +62,34 @@ class SHWFSSimulator:
     def __init__(self, pupil_grid, pupil_diameter=1.0, num_lenslets=16,
                  f_number=20, wavelength=500e-9, read_noise_e=2.0,
                  photon_noise=True, flux_scale=1e8,
-                 centroid_method='tcog', threshold_frac=0.2, seed=None):
+                 centroid_method='tcog', threshold_frac=0.2,
+                 calibrate_gain=True, seed=None):
         self.pupil_grid = pupil_grid
         self.pupil_diameter = pupil_diameter
         self.num_lenslets = num_lenslets
+        self.f_number = f_number
         self.wavelength = wavelength
         self.read_noise_e = read_noise_e
         self.photon_noise = photon_noise
         self.flux_scale = flux_scale
         self.centroid_method = centroid_method
         self.threshold_frac = threshold_frac
+        self.calibrate_gain = calibrate_gain
         self.rng = np.random.default_rng(seed)
+
+        # Check microlens array Nyquist sampling: lenslet edge phase step
+        # exceeds pi when pixel_scale >= wavelength * f_number.
+        pixel_scale = float(pupil_grid.delta[0])
+        nyquist_limit = wavelength * f_number
+        if pixel_scale >= nyquist_limit:
+            warnings.warn(
+                f"Pupil grid pixel scale ({pixel_scale*1e6:.2f} um) >= "
+                f"microlens Nyquist limit ({nyquist_limit*1e6:.2f} um = "
+                f"wavelength * f_number). Microlens phase will alias and "
+                f"slopes may invert or diverge.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         self.aperture = hp.make_circular_aperture(pupil_diameter)(pupil_grid)
 
@@ -128,8 +148,54 @@ class SHWFSSimulator:
             self.reference_centroids = (ref.reshape(2, -1) if ref.ndim == 1
                                         else ref)
 
+        # Calibrate effective centroid gain (e.g. TCoG quad-cell gain)
+        # using a small linear tilt well inside the linear regime.
+        self.centroid_gain = 1.0
+        if calibrate_gain:
+            self.centroid_gain = self._calibrate_centroid_gain()
+
         # Per-frame diagnostic: SNR per subaperture (updated by simulate_frame).
         self.last_snr = np.zeros(self.n_subapertures)
+
+    def _measure_raw_centroids(self, image):
+        """Extract raw (2, n_subapertures) centroid positions from an image."""
+        if self.centroid_method == 'tcog':
+            cx, cy, self.last_snr = self._tcog_centroids(image)
+            return np.array([cx, cy])
+        raw_est = self.estimator.estimate([image])
+        raw = np.asarray(raw_est)
+        if raw.ndim == 1:
+            raw = raw.reshape(2, -1)
+        self.last_snr = np.full(self.n_subapertures, np.nan)
+        return raw
+
+    def _calibrate_centroid_gain(self):
+        """
+        Calibrate the ratio of measured centroid displacement to the
+        geometric-optics displacement using a small linear x-tilt.
+        """
+        # Target shift = 5% of diffraction spot width (lambda * f_number)
+        target_shift = 0.05 * self.wavelength * self.f_number
+        grad_x = (2.0 * np.pi / self.wavelength) * (target_shift / self.f_lenslet)
+        cal_phase = grad_x * np.asarray(self.pupil_grid.x)
+        cal_field = self.aperture * np.exp(1j * cal_phase)
+        cal_wf = hp.Wavefront(hp.Field(cal_field, self.pupil_grid), self.wavelength)
+        cal_image = self._detect(self.optics.forward(cal_wf).power, noisy=False)
+        raw = self._measure_raw_centroids(cal_image)
+        dx = raw[0] - self.reference_centroids[0]
+
+        # Use interior subapertures (not vignetted by pupil edge) when available.
+        sa_idx = self.estimator.estimation_subapertures
+        mla_x = np.asarray(self.mla_grid.x).ravel()[sa_idx]
+        mla_y = np.asarray(self.mla_grid.y).ravel()[sa_idx]
+        r_sa = np.sqrt(mla_x ** 2 + mla_y ** 2)
+        interior = r_sa < (self.pupil_diameter / 2.0 - self.lenslet_pitch * 0.7)
+        samples = dx[interior] if np.any(interior) else dx
+
+        gain = float(np.median(samples) / target_shift)
+        if not np.isfinite(gain) or gain <= 0.0:
+            return 1.0
+        return gain
 
     # ── Detection ────────────────────────────────────────────────────
 
@@ -230,17 +296,8 @@ class SHWFSSimulator:
         detector_power = self.optics.forward(wf).power
         image = self._detect(detector_power, noisy=noisy)
 
-        if self.centroid_method == 'tcog':
-            cx, cy, self.last_snr = self._tcog_centroids(image)
-            raw = np.array([cx, cy])
-        else:
-            raw_est = self.estimator.estimate([image])
-            raw = np.asarray(raw_est)
-            if raw.ndim == 1:
-                raw = raw.reshape(2, -1)
-            self.last_snr = np.full(self.n_subapertures, np.nan)
-
-        slopes = raw - self.reference_centroids
+        raw = self._measure_raw_centroids(image)
+        slopes = (raw - self.reference_centroids) / self.centroid_gain
         return image, slopes
 
 
